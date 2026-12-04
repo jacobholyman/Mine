@@ -19,3 +19,8 @@ Packages/
 # extracted strings are copyrighted material that may not be
 # redistributed. They stay local-only. See README "분석 산출물".
 analysis/extracted/
+
+# ── Session handoff & memory (local-only — do not publish) ──────────
+# NEXT.md = 세션 인계 메모, memory/ = 세션 간 기억. 로컬 전용.
+NEXT.md
+memory/
