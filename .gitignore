@@ -1,0 +1,21 @@
+# Build artifacts (large, regenerable)
+.build/
+*.o
+*.swiftpm/
+
+# macOS junk
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+
+# Xcode / SwiftPM user state
+xcuserdata/
+*.xcuserstate
+Packages/
+
+# ── Analysis artifacts — DO NOT PUBLISH ─────────────────────────────
+# everything.exe (proprietary voidtools binary), Everything.lng, and
+# extracted strings are copyrighted material that may not be
+# redistributed. They stay local-only. See README "분석 산출물".
+analysis/extracted/
