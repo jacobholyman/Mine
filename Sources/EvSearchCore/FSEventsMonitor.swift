@@ -18,6 +18,12 @@ public final class FSEventsMonitor {
     private let pendingLock = NSLock()
     private var flushTimer: DispatchSourceTimer?
 
+    /// Guards `stream` against concurrent start/stop, and the generation
+    /// counter invalidates an in-flight `start()` whose `FSEventStreamCreate`
+    /// is still blocked (see start() below).
+    private let stateLock = NSLock()
+    private var startGeneration = 0
+
     /// - Parameters:
     ///   - paths: roots to watch (typically the indexed volume roots).
     ///   - latency: event coalescing latency in seconds (Everything's
@@ -31,8 +37,18 @@ public final class FSEventsMonitor {
         self.queue = DispatchQueue(label: "evsearch.fsevents", qos: .utility)
     }
 
+    /// Creates and starts the stream. NOTE: `FSEventStreamCreate` can block
+    /// for a long time (it opens every watched path; TCC permission checks
+    /// on protected folders like ~/Downloads can stall it indefinitely), so
+    /// callers must NOT invoke this on the main thread — SearchModel
+    /// dispatches it to a utility queue.
     public func start() {
-        guard stream == nil, !paths.isEmpty else { return }
+        stateLock.lock()
+        guard stream == nil, !paths.isEmpty else { stateLock.unlock(); return }
+        startGeneration += 1
+        let generation = startGeneration
+        stateLock.unlock()
+
         var context = FSEventStreamContext(
             version: 0,
             info: Unmanaged.passUnretained(self).toOpaque(),
@@ -52,7 +68,17 @@ public final class FSEventsMonitor {
             latency,
             UInt32(kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagNoDefer | kFSEventStreamCreateFlagWatchRoot)
         ) else { return }
+
+        stateLock.lock()
+        guard generation == startGeneration else {
+            // stop() arrived while creation was blocked — drop this stream.
+            stateLock.unlock()
+            FSEventStreamRelease(s)
+            return
+        }
         stream = s
+        stateLock.unlock()
+
         FSEventStreamSetDispatchQueue(s, queue)
         FSEventStreamStart(s)
         isRunning = true
@@ -60,11 +86,17 @@ public final class FSEventsMonitor {
     }
 
     public func stop() {
-        guard let s = stream else { return }
+        stateLock.lock()
+        // Invalidate any in-flight start() so its blocked creation is
+        // discarded instead of leaking a running stream.
+        startGeneration += 1
+        let s = stream
+        stream = nil
+        stateLock.unlock()
+        guard let s = s else { return }
         FSEventStreamStop(s)
         FSEventStreamInvalidate(s)
         FSEventStreamRelease(s)
-        stream = nil
         isRunning = false
         flushTimer?.cancel()
         flushTimer = nil

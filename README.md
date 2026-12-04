@@ -49,10 +49,17 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test   # 34 tests
   area (just like Everything's tray icon).
   - **Left click**: toggle the search window open/hidden
   - **Right click** (or ⌃-click): dropdown menu — index status, toggle window, add folder,
-    reindex, toggle watch, settings (⌘,), quit
+    reindex, toggle watch, help, settings (⌘,), quit
 - Results appear as you type in the search box (search-as-you-type, same as Everything)
 - Double-click / Enter: open · Right-click: reveal in Finder, copy path/name
+- **View modes** (toolbar picker or View menu, Everything's view menu analogue):
+  Details (sortable columns), List, Small Icons, Large Icons — the choice is persisted
+- **Sorting**: click a column header in Details view to sort by that property; click
+  again to reverse. Columns can be toggled from View ▸ Columns
+  (Name, Parent Path, Path, Extension, Size, Modified, Created)
 - Menu: **File ▸ Add Folders to Index…** (⇧⌘O), **Rebuild Index** (⇧⌘K), **Watch for Changes** toggle
+- **Help**: Help menu ▸ Mine Help (⌘?) — in-app reference for search syntax, view modes,
+  sorting and shortcuts (also in the menu-bar dropdown)
 - The `Watch` checkbox in the status bar turns FSEvents live monitoring on/off
 - Index store: `~/Library/Application Support/Mine/index.dat` (auto-saved on quit, auto-loaded on start)
 - Excludes list: `~/Library/Application Support/Mine/excludes.txt` (one per line; treated as a

@@ -17,6 +17,13 @@ enum MainWindowController {
             openWindowAction?(id: "main")
         }
     }
+
+    /// Opens (or raises) the in-app Help window. Uses the same captured
+    /// openWindow action as the main window — valid for the app's lifetime.
+    static func openHelpWindow() {
+        NSApp.activate(ignoringOtherApps: true)
+        openWindowAction?(id: "help")
+    }
 }
 
 /// Menu-bar (status item) controller — the analogue of Everything's tray
@@ -99,6 +106,10 @@ final class MenuBarManager: NSObject, NSMenuDelegate {
 
         menu.addItem(.separator())
 
+        let help = NSMenuItem(title: "도움말", action: #selector(openHelp), keyEquivalent: "")
+        help.target = self
+        menu.addItem(help)
+
         let settings = NSMenuItem(title: "설정…", action: #selector(openSettings), keyEquivalent: ",")
         settings.target = self
         menu.addItem(settings)
@@ -128,6 +139,10 @@ final class MenuBarManager: NSObject, NSMenuDelegate {
         if let model = SearchModel.shared {
             model.watchEnabled.toggle()
         }
+    }
+
+    @objc private func openHelp() {
+        MainWindowController.openHelpWindow()
     }
 
     @objc private func openSettings() {

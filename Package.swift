@@ -4,7 +4,7 @@ import PackageDescription
 let package = Package(
     name: "EvSearch",
     platforms: [
-        .macOS(.v14)
+        .macOS("14.4")
     ],
     products: [
         .library(name: "EvSearchCore", targets: ["EvSearchCore"]),

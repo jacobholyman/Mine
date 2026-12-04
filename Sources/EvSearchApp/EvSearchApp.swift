@@ -42,7 +42,38 @@ struct MineApp: App {
                     Text("Watch for Changes")
                 }
             }
+            CommandMenu("View") {
+                Picker("View Mode", selection: Binding(
+                    get: { model.viewMode },
+                    set: { model.viewMode = $0 }
+                )) {
+                    ForEach(MineViewMode.allCases) { mode in
+                        Text(mode.menuTitle).tag(mode)
+                    }
+                }
+                .pickerStyle(.inline)
+                Divider()
+                ForEach(ResultColumn.allCases) { column in
+                    Toggle(isOn: Binding(
+                        get: { model.visibleColumns.contains(column) },
+                        set: { model.toggleColumn(column, visible: $0) }
+                    )) {
+                        Text(column.title)
+                    }
+                }
+            }
+            CommandGroup(replacing: .help) {
+                Button("Mine Help") {
+                    MainWindowController.openHelpWindow()
+                }
+                .keyboardShortcut("?", modifiers: [.command])
+                .help("Search syntax, view modes, sorting and shortcuts")
+            }
         }
+        Window("Mine Help", id: "help") {
+            HelpView()
+        }
+        .defaultSize(width: 640, height: 600)
         Settings {
             SettingsView()
                 .environmentObject(model)

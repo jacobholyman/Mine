@@ -21,6 +21,7 @@ Packages/
 analysis/extracted/
 
 # ── Session handoff & memory (local-only — do not publish) ──────────
-# NEXT.md = 세션 인계 메모, memory/ = 세션 간 기억. 로컬 전용.
+# NEXT.md = 세션 인계 메모, memory/ = 세션 간 기억, log/ = 개발 로그. 로컬 전용.
 NEXT.md
 memory/
+log/

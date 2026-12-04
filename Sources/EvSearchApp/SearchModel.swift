@@ -28,6 +28,21 @@ final class SearchModel: ObservableObject {
     }
     @Published private(set) var statusMessage: String = ""
 
+    /// Results view mode (Everything's view menu analogue). Persisted.
+    @Published var viewMode: MineViewMode = .details {
+        didSet { UserDefaults.standard.set(viewMode.rawValue, forKey: "mine.viewMode") }
+    }
+    /// Which property columns are visible in Details view. Persisted.
+    @Published var visibleColumns: Set<ResultColumn> = Set(ResultColumn.defaultVisible) {
+        didSet {
+            UserDefaults.standard.set(visibleColumns.map(\.rawValue).sorted(), forKey: "mine.visibleColumns")
+        }
+    }
+
+    func toggleColumn(_ column: ResultColumn, visible: Bool) {
+        if visible { visibleColumns.insert(column) } else { visibleColumns.remove(column) }
+    }
+
     /// Registered top-level index roots (Everything's "index files/folders" list).
     @Published private(set) var roots: [String] = []
 
@@ -37,6 +52,13 @@ final class SearchModel: ObservableObject {
 
     init() {
         SearchModel.shared = self
+        if let raw = UserDefaults.standard.string(forKey: "mine.viewMode") {
+            viewMode = MineViewMode(rawValue: raw) ?? .details
+        }
+        if let stored = UserDefaults.standard.stringArray(forKey: "mine.visibleColumns") {
+            let set = Set(stored.compactMap { ResultColumn(rawValue: $0) })
+            if !set.isEmpty { visibleColumns = set }
+        }
         roots = IndexRoots.load()
         loadExcludesFile()
     }
@@ -189,12 +211,19 @@ final class SearchModel: ObservableObject {
         guard !roots.isEmpty else { return }
         let ix = index
         let ap = IndexChangeApplier(index: ix)
-        let m = FSEventsMonitor(paths: roots) { paths in
+        let paths = roots
+        let m = FSEventsMonitor(paths: paths) { paths in
             ap.apply(paths: paths)
         }
         monitor = m
         applier = ap
-        m.start()
+        // FSEventStreamCreate opens every watched path and can block
+        // indefinitely (TCC permission checks on protected folders such as
+        // ~/Downloads stall the syscall) — keep it off the main thread so
+        // the UI stays responsive and any permission prompt can appear.
+        DispatchQueue.global(qos: .utility).async {
+            m.start()
+        }
     }
 
     func stopWatcher() {

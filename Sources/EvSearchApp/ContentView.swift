@@ -7,6 +7,9 @@ struct ContentView: View {
     @Environment(\.openWindow) private var openWindow
     @Environment(\.openSettings) private var openSettings
     @State private var selectedRecordIDs: Set<FileRecord.ID> = []
+    /// Sort state for Details view — clicking a column header updates this
+    /// (Everything sorts its list view the same way).
+    @State private var sortOrder: [KeyPathComparator<FileRecord>] = []
     @FocusState private var searchFocused: Bool
 
     var body: some View {
@@ -16,14 +19,28 @@ struct ContentView: View {
             if model.roots.isEmpty {
                 OnboardingView()
             } else {
-                resultsTable
+                resultsArea
             }
             Divider()
             statusBar
         }
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Picker("View", selection: $model.viewMode) {
+                    ForEach(MineViewMode.allCases) { mode in
+                        Image(systemName: mode.symbol)
+                            .help(mode.helpText)
+                            .tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 190)
+            }
+        }
         .onAppear {
             searchFocused = true
-            // Let the menu-bar status item re-open this window and Settings.
+            // Let the menu-bar status item re-open this window, Settings and Help.
             MainWindowController.openWindowAction = openWindow
             MainWindowController.openSettingsAction = openSettings
         }
@@ -65,11 +82,38 @@ struct ContentView: View {
         .padding(.vertical, 10)
     }
 
-    // MARK: - Results table
+    // MARK: - Results area (view-mode switch)
 
-    private var resultsTable: some View {
-        Table(model.results, selection: $selectedRecordIDs) {
-            TableColumn("Name") { record in
+    @ViewBuilder
+    private var resultsArea: some View {
+        switch model.viewMode {
+        case .details:    detailsTable
+        case .list:       listView
+        case .smallIcons: iconGrid(iconSize: 32)
+        case .largeIcons: iconGrid(iconSize: 64)
+        }
+    }
+
+    /// Results in the user's current sort order. Table also receives the
+    /// sortOrder binding (header clicks + indicator arrows); sorting here as
+    /// well keeps every view mode consistent and guarantees the order even
+    /// if the table did not re-sort internally.
+    private var sortedResults: [FileRecord] {
+        guard !sortOrder.isEmpty else { return model.results }
+        return model.results.sorted { a, b in
+            for comparator in sortOrder {
+                let result = comparator.compare(a, b)
+                if result != .orderedSame { return result == .orderedAscending }
+            }
+            return false
+        }
+    }
+
+    // MARK: - Details view (sortable table)
+
+    private var detailsTable: some View {
+        Table(sortedResults, selection: $selectedRecordIDs, sortOrder: $sortOrder) {
+            TableColumn("Name", value: \.name) { record in
                 HStack(spacing: 5) {
                     Image(systemName: record.isDirectory ? "folder.fill" : "doc.fill")
                         .foregroundStyle(record.isDirectory ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
@@ -79,52 +123,120 @@ struct ContentView: View {
                 }
             }
             .width(min: 180, ideal: 260)
-            TableColumn("Parent Path") { record in
-                Text(record.parentPath)
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-            }
-            .width(min: 160, ideal: 240)
-            TableColumn("Size") { record in
-                Text(record.sizeString)
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-            }
-            .width(min: 70, ideal: 90)
-            TableColumn("Modified") { record in
-                if let d = record.modifiedDate {
-                    Text(d, format: .dateTime.year().month().day().hour().minute())
+            if model.visibleColumns.contains(.parentPath) {
+                TableColumn("Parent Path", value: \.parentPath) { record in
+                    Text(record.parentPath)
                         .foregroundStyle(.secondary)
-                } else {
-                    Text("—").foregroundStyle(.tertiary)
+                        .textSelection(.enabled)
                 }
+                .width(min: 160, ideal: 240)
             }
-            .width(min: 110, ideal: 140)
+            if model.visibleColumns.contains(.path) {
+                TableColumn("Path", value: \.path) { record in
+                    Text(record.path)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+                .width(min: 200, ideal: 300)
+            }
+            if model.visibleColumns.contains(.fileExtension) {
+                TableColumn("Extension", value: \.fileExtension) { record in
+                    Text(record.fileExtension.isEmpty ? "—" : record.fileExtension)
+                        .foregroundStyle(.secondary)
+                }
+                .width(min: 60, ideal: 80)
+            }
+            if model.visibleColumns.contains(.size) {
+                TableColumn("Size", value: \.size) { record in
+                    Text(record.sizeString)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+                .width(min: 70, ideal: 90)
+            }
+            if model.visibleColumns.contains(.modified) {
+                TableColumn("Modified", value: \.modifiedSortKey) { record in
+                    if let d = record.modifiedDate {
+                        Text(d, format: .dateTime.year().month().day().hour().minute())
+                    } else {
+                        Text("—")
+                    }
+                }
+                .width(min: 110, ideal: 140)
+            }
+            if model.visibleColumns.contains(.created) {
+                TableColumn("Created", value: \.createdSortKey) { record in
+                    if let d = record.createdDate {
+                        Text(d, format: .dateTime.year().month().day().hour().minute())
+                    } else {
+                        Text("—")
+                    }
+                }
+                .width(min: 110, ideal: 140)
+            }
         }
         .contextMenu(forSelectionType: FileRecord.ID.self) { ids in
-            let selected = model.results.filter { ids.contains($0.id) }
-            Button("Open") {
-                if let first = selected.first { model.open(first) }
-            }
-            .disabled(selected.isEmpty)
-            Button("Reveal in Finder") {
-                if let first = selected.first { model.revealInFinder(first) }
-            }
-            .disabled(selected.isEmpty)
-            Divider()
-            Button("Copy Path") {
-                if let first = selected.first { model.copyPath(first) }
-            }
-            .disabled(selected.isEmpty)
-            Button("Copy Name") {
-                if let first = selected.first { model.copyName(first) }
-            }
-            .disabled(selected.isEmpty)
+            ResultContextMenu(ids: ids, records: model.results)
         } primaryAction: { ids in
             if let id = ids.first,
                let record = model.results.first(where: { $0.id == id }) {
                 model.open(record)
             }
+        }
+    }
+
+    // MARK: - List view
+
+    private var listView: some View {
+        List(selection: $selectedRecordIDs) {
+            ForEach(sortedResults) { record in
+                HStack(spacing: 8) {
+                    Image(nsImage: FileIconCache.shared.icon(for: record.path))
+                        .resizable()
+                        .frame(width: 16, height: 16)
+                    Text(highlighted(record.name, query: model.queryText))
+                        .textSelection(.enabled)
+                    Spacer()
+                    Text(record.isDirectory ? "<DIR>" : record.sizeString)
+                        .font(.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                    if let d = record.modifiedDate {
+                        Text(d, format: .dateTime.month().day().year())
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .onTapGesture(count: 2) {
+                    model.open(record)
+                }
+            }
+        }
+        .contextMenu(forSelectionType: FileRecord.ID.self) { ids in
+            ResultContextMenu(ids: ids, records: model.results)
+        }
+    }
+
+    // MARK: - Icon views
+
+    private func iconGrid(iconSize: CGFloat) -> some View {
+        ScrollView {
+            LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: iconSize + 56), spacing: 10)],
+                spacing: 10
+            ) {
+                ForEach(sortedResults) { record in
+                    IconCell(
+                        record: record,
+                        iconSize: iconSize,
+                        isSelected: selectedRecordIDs.contains(record.id),
+                        query: model.queryText,
+                        onSelect: { selectedRecordIDs = [record.id] },
+                        onOpen: { model.open(record) }
+                    )
+                }
+            }
+            .padding(12)
         }
     }
 
@@ -158,29 +270,105 @@ struct ContentView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
     }
-
-    // MARK: - Highlighting
-
-    /// Bold the first matched term range inside a name (Everything highlights matches).
-    private func highlighted(_ text: String, query: String) -> AttributedString {
-        var attributed = AttributedString(text)
-        let terms = SearchQuery.tokenize(query)
-        for term in terms {
-            guard !term.isEmpty, !term.contains(":"), !term.contains("*"), !term.contains("?") else { continue }
-            let range = text.range(of: term, options: .caseInsensitive)
-            if let range = range {
-                if let attrRange = Range(range, in: attributed) {
-                    attributed[attrRange].font = .body.bold()
-                }
-            }
-        }
-        return attributed
-    }
 }
 
 // FileRecord needs Identifiable for Table selection
 extension FileRecord: Identifiable {
     public var id: String { path }
+}
+
+// Sortable-table columns require non-optional Comparable values (Optional does
+// not conform to Comparable), so dates get wrapper sort keys. Records without
+// a date sort as oldest — Everything treats missing dates the same way.
+extension FileRecord {
+    var modifiedSortKey: Date { modifiedDate ?? Date.distantPast }
+    var createdSortKey: Date { createdDate ?? Date.distantPast }
+}
+
+// MARK: - Shared pieces
+
+/// Context menu shared by Details and List views (Everything's result menu).
+private struct ResultContextMenu: View {
+    let ids: Set<FileRecord.ID>
+    let records: [FileRecord]
+
+    var body: some View {
+        let selected = records.filter { ids.contains($0.id) }
+        Button("Open") {
+            if let first = selected.first { SearchModel.shared?.open(first) }
+        }
+        .disabled(selected.isEmpty)
+        Button("Reveal in Finder") {
+            if let first = selected.first { SearchModel.shared?.revealInFinder(first) }
+        }
+        .disabled(selected.isEmpty)
+        Divider()
+        Button("Copy Path") {
+            if let first = selected.first { SearchModel.shared?.copyPath(first) }
+        }
+        .disabled(selected.isEmpty)
+        Button("Copy Name") {
+            if let first = selected.first { SearchModel.shared?.copyName(first) }
+        }
+        .disabled(selected.isEmpty)
+    }
+}
+
+/// One cell of the icon grid views.
+private struct IconCell: View {
+    let record: FileRecord
+    let iconSize: CGFloat
+    let isSelected: Bool
+    let query: String
+    let onSelect: () -> Void
+    let onOpen: () -> Void
+
+    var body: some View {
+        VStack(spacing: 5) {
+            Image(nsImage: FileIconCache.shared.icon(for: record.path))
+                .resizable()
+                .frame(width: iconSize, height: iconSize)
+            Text(highlighted(record.name, query: query))
+                .font(.caption)
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
+                .foregroundStyle(isSelected ? Color.white : Color.primary)
+        }
+        .padding(.vertical, 8)
+        .padding(.horizontal, 6)
+        .frame(maxWidth: .infinity)
+        .background {
+            if isSelected {
+                RoundedRectangle(cornerRadius: 6).fill(Color.accentColor)
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2, perform: onOpen)
+        .simultaneousGesture(TapGesture(count: 1).onEnded { onSelect() })
+        .contextMenu {
+            Button("Open") { onOpen() }
+            Button("Reveal in Finder") { SearchModel.shared?.revealInFinder(record) }
+            Divider()
+            Button("Copy Path") { SearchModel.shared?.copyPath(record) }
+            Button("Copy Name") { SearchModel.shared?.copyName(record) }
+        }
+    }
+}
+
+/// Bold the first matched term range inside a name (Everything highlights matches).
+private func highlighted(_ text: String, query: String) -> AttributedString {
+    var attributed = AttributedString(text)
+    let terms = SearchQuery.tokenize(query)
+    for term in terms {
+        guard !term.isEmpty, !term.contains(":"), !term.contains("*"), !term.contains("?") else { continue }
+        let range = text.range(of: term, options: .caseInsensitive)
+        if let range = range {
+            if let attrRange = Range(range, in: attributed) {
+                attributed[attrRange].font = .body.bold()
+            }
+        }
+    }
+    return attributed
 }
 
 struct OnboardingView: View {
@@ -217,4 +405,3 @@ struct OnboardingView: View {
         .padding(30)
     }
 }
-
