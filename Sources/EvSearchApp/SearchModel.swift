@@ -253,7 +253,9 @@ final class SearchModel: ObservableObject {
             }
             do {
                 let query = try SearchQuery.parse(text)
-                let result = self.engine.search(query, in: self.index)
+                let result = self.engine.search(query, in: self.index,
+                                                isCancelled: { Task.isCancelled })
+                if Task.isCancelled { return }
                 await MainActor.run {
                     self.results = result.records
                     self.totalMatched = result.totalMatched

@@ -80,9 +80,8 @@ final class SearchQueryTests: XCTestCase {
     func testDateRangeParsing() throws {
         let cal = Calendar.current
         let (start, end) = try SearchQuery.parseDateRange("today")
-        XCTAssertNotNil(start)
-        XCTAssertNil(end)
         XCTAssertEqual(cal.startOfDay(for: Date()), start)
+        XCTAssertEqual(cal.date(byAdding: .day, value: 1, to: start!), end) // the whole day
 
         let (s2, e2) = try SearchQuery.parseDateRange(">2024-06-01")
         XCTAssertNotNil(s2)
@@ -185,10 +184,12 @@ final class SearchEngineTests: XCTestCase {
     }
 
     func testEmptyFilter() throws {
-        let q = try SearchQuery.parse("empty:")
-        let result = SearchEngine().search(q, in: makeIndex())
-        XCTAssertEqual(result.totalMatched, 1)
-        XCTAssertEqual(result.records.first?.name, "empty.dat")
+        // Everything: "empty: Search for empty folders" — Downloads holds a file
+        let result = SearchEngine().search(try SearchQuery.parse("empty:"), in: makeIndex())
+        XCTAssertEqual(result.records.map(\.name), ["Safari.app"])
+        // zero-byte files: size:0 / size:empty
+        let zero = SearchEngine().search(try SearchQuery.parse("size:empty"), in: makeIndex())
+        XCTAssertEqual(zero.records.map(\.name), ["empty.dat"])
     }
 
     func testRegex() throws {
@@ -259,6 +260,74 @@ final class SearchEngineTests: XCTestCase {
         XCTAssertFalse(GlobMatcher.containsWholeWord(needle: "report", haystack: "unreported"))
         XCTAssertFalse(GlobMatcher.containsWholeWord(needle: "report", haystack: "reports"))
         XCTAssertTrue(GlobMatcher.containsWholeWord(needle: "cat", haystack: "cat"))
+    }
+
+    // MARK: - Dupe functions (sizedupe:, dupe:, ...)
+
+    func makeDupeIndex() -> FileIndex {
+        let d1 = Date(timeIntervalSinceReferenceDate: 1_000)
+        let d2 = Date(timeIntervalSinceReferenceDate: 2_000)
+        let ix = FileIndex()
+        ix.upsertAll([
+            FileRecord(path: "/a/photo.jpg", size: 500, modifiedDate: d1),
+            FileRecord(path: "/b/copy-of-photo.jpg", size: 500, modifiedDate: d2),
+            FileRecord(path: "/c/Photo.JPG", size: 900, modifiedDate: d1),
+            FileRecord(path: "/c/photo.png", size: 700, modifiedDate: d2),
+            FileRecord(path: "/d/notes.txt", size: 500, modifiedDate: nil),
+            FileRecord(path: "/d/unique.txt", size: 123, modifiedDate: nil),
+            FileRecord(path: "/e", isDirectory: true),
+            FileRecord(path: "/f", isDirectory: true),
+        ])
+        return ix
+    }
+
+    func testSizeDupe() throws {
+        let r = SearchEngine().search(try SearchQuery.parse("sizedupe:"), in: makeDupeIndex())
+        // three 500-byte files; folders (size 0) are excluded
+        XCTAssertEqual(r.records.map(\.path), ["/a/photo.jpg", "/b/copy-of-photo.jpg", "/d/notes.txt"])
+        XCTAssertEqual(r.totalMatched, 3)
+    }
+
+    func testSizeDupeCombinesWithFilters() throws {
+        // only the jpgs are compared: 500, 500, 900 -> the two 500s
+        let r = SearchEngine().search(try SearchQuery.parse("sizedupe: ext:jpg"), in: makeDupeIndex())
+        XCTAssertEqual(r.totalMatched, 2)
+        let none = SearchEngine().search(try SearchQuery.parse("sizedupe: ext:txt"), in: makeDupeIndex())
+        XCTAssertEqual(none.totalMatched, 0)
+    }
+
+    func testNameDupeIsCaseInsensitive() throws {
+        let r = SearchEngine().search(try SearchQuery.parse("dupe:"), in: makeDupeIndex())
+        XCTAssertEqual(Set(r.records.map(\.path)), ["/a/photo.jpg", "/c/Photo.JPG"])
+    }
+
+    func testNamePartDupe() throws {
+        let r = SearchEngine().search(try SearchQuery.parse("namepartdupe:"), in: makeDupeIndex())
+        XCTAssertEqual(Set(r.records.map(\.path)), ["/a/photo.jpg", "/c/Photo.JPG", "/c/photo.png"])
+    }
+
+    func testDateModifiedDupeSkipsMissingDates() throws {
+        let r = SearchEngine().search(try SearchQuery.parse("dmdupe:"), in: makeDupeIndex())
+        XCTAssertEqual(r.totalMatched, 4) // d1 x2 + d2 x2; nil dates never match
+    }
+
+    func testDupeAliases() throws {
+        XCTAssertEqual(try SearchQuery.parse("dupesize:").dupeKey, .size)
+        XCTAssertEqual(try SearchQuery.parse("datecreateddupe:").dupeKey, .created)
+        XCTAssertEqual(try SearchQuery.parse("dupenamepart:").dupeKey, .namePart)
+        XCTAssertFalse(try SearchQuery.parse("sizedupe:").isEmpty)
+    }
+
+    func testUnsupportedEverythingFunctionThrows() {
+        XCTAssertThrowsError(try SearchQuery.parse("attrib:H"))
+        XCTAssertThrowsError(try SearchQuery.parse("album:x"))
+        XCTAssertThrowsError(try SearchQuery.parse("regex:([")) // invalid regex is an error, not 0 results
+    }
+
+    func testExtSemicolonAndDateAliases() throws {
+        let q = try SearchQuery.parse("ext:jpg;png datemodified:today")
+        XCTAssertEqual(q.extensions ?? [], ["jpg", "png"])
+        XCTAssertEqual(q.dateFilters.count, 1)
     }
 }
 
@@ -362,4 +431,190 @@ final class IndexStoreTests: XCTestCase {
         try Data([1, 2, 3, 4, 5]).write(to: tmp)
         XCTAssertThrowsError(try IndexStore.load(from: tmp))
     }
+}
+
+/// Everything search syntax beyond single terms: operators, modifiers,
+/// macros and functions (everything.exe 1.4.1.1032 "Search Syntax" help).
+final class EverythingSyntaxTests: XCTestCase {
+
+    let d = Date(timeIntervalSinceReferenceDate: 800_000_000) // 2026-05-09
+
+    func index() -> FileIndex {
+        let ix = FileIndex()
+        ix.upsertAll([
+            FileRecord(path: "/r", isDirectory: true),
+            FileRecord(path: "/r/docs", isDirectory: true),
+            FileRecord(path: "/r/docs/Report PSCAD.pdf", size: 2 * 1024 * 1024, modifiedDate: d),
+            FileRecord(path: "/r/docs/pscad notes.txt", size: 5_000, modifiedDate: d),
+            FileRecord(path: "/r/docs/unreported.doc", size: 50_000),
+            FileRecord(path: "/r/pics", isDirectory: true),
+            FileRecord(path: "/r/pics/cat.jpg", size: 300_000),
+            FileRecord(path: "/r/pics/dog.png", size: 20 * 1024 * 1024),
+            FileRecord(path: "/r/pics/old", isDirectory: true),
+            FileRecord(path: "/r/music/song.mp3", size: 4_000_000),
+            FileRecord(path: "/r/empty", isDirectory: true),
+        ])
+        return ix
+    }
+
+    func names(_ q: String) throws -> Set<String> {
+        Set(SearchEngine().search(try SearchQuery.parse(q), in: index()).records.map(\.name))
+    }
+
+    // Operators
+
+    func testOr() throws {
+        XCTAssertEqual(try names("cat|dog"), ["cat.jpg", "dog.png"])
+    }
+
+    func testNot() throws {
+        XCTAssertEqual(try names("pscad !ext:pdf"), ["pscad notes.txt"])
+    }
+
+    func testOrBindsTighterThanAnd() throws {
+        // "a b|c" = a AND (b OR c)
+        XCTAssertEqual(try names("pscad notes|report"), ["Report PSCAD.pdf", "pscad notes.txt"])
+        XCTAssertEqual(try names("ext:jpg cat|dog"), ["cat.jpg"])
+    }
+
+    func testGrouping() throws {
+        XCTAssertEqual(try names("<ext:jpg|ext:png> !cat"), ["dog.png"])
+        // comparison signs right after a function colon are not brackets
+        XCTAssertEqual(try names("<size:>10mb|ext:mp3>"), ["dog.png", "song.mp3"])
+    }
+
+    // Modifiers
+
+    func testAttachedModifierKeepsItsText() throws {
+        XCTAssertEqual(try names("case:PSCAD"), ["Report PSCAD.pdf"])
+        XCTAssertEqual(try names("ww:report"), ["Report PSCAD.pdf"])
+        XCTAssertEqual(try names("nocase:pscad"), ["Report PSCAD.pdf", "pscad notes.txt"])
+    }
+
+    func testStartEndWholeFilename() throws {
+        XCTAssertEqual(try names("startwith:cat"), ["cat.jpg"])
+        XCTAssertEqual(try names("endwith:.png"), ["dog.png"])
+        XCTAssertEqual(try names("wfn:cat.jpg"), ["cat.jpg"])
+        XCTAssertEqual(try names("wfn:cat"), [])
+    }
+
+    func testPathModifierAndFileFolder() throws {
+        XCTAssertEqual(try names("path:pics file:"), ["cat.jpg", "dog.png"])
+        XCTAssertEqual(try names("folder:o"), ["docs", "old"])
+        XCTAssertEqual(try names("file:o ext:png|ext:doc"), ["dog.png", "unreported.doc"])
+    }
+
+    func testNoWildcards() throws {
+        let ix = FileIndex()
+        ix.upsertAll([FileRecord(path: "/x/a*b.txt"), FileRecord(path: "/x/axb.txt")])
+        let r = SearchEngine().search(try SearchQuery.parse("nowildcards:a*b"), in: ix)
+        XCTAssertEqual(r.records.map(\.name), ["a*b.txt"])
+    }
+
+    // Macros
+
+    func testTypeMacros() throws {
+        XCTAssertEqual(try names("pic:"), ["cat.jpg", "dog.png"])
+        XCTAssertEqual(try names("audio:"), ["song.mp3"])
+        XCTAssertEqual(try names("doc:"), ["Report PSCAD.pdf", "pscad notes.txt", "unreported.doc"])
+        XCTAssertEqual(try names("pic:cat"), ["cat.jpg"])
+    }
+
+    func testLiteralMacros() throws {
+        let ix = FileIndex()
+        ix.upsertAll([FileRecord(path: "/x/R&D.txt"), FileRecord(path: "/x/RD.txt")])
+        XCTAssertEqual(SearchEngine().search(try SearchQuery.parse("amp:"), in: ix).records.map(\.name), ["R&D.txt"])
+        XCTAssertEqual(SearchEngine().search(try SearchQuery.parse("#38:"), in: ix).records.map(\.name), ["R&D.txt"])
+    }
+
+    // Functions
+
+    func testSizeConstantsAndRanges() throws {
+        XCTAssertEqual(try names("size:tiny"), ["pscad notes.txt"])
+        XCTAssertEqual(try names("size:huge"), ["dog.png"])
+        XCTAssertEqual(try names("size:1mb..5mb"), ["Report PSCAD.pdf", "song.mp3"])
+    }
+
+    func testDates() throws {
+        XCTAssertEqual(try names("dm:2026-05-09"), ["Report PSCAD.pdf", "pscad notes.txt"])
+        XCTAssertEqual(try names("dm:2026"), ["Report PSCAD.pdf", "pscad notes.txt"])
+        XCTAssertEqual(try names("dm:202605"), ["Report PSCAD.pdf", "pscad notes.txt"])
+        XCTAssertEqual(try names("dm:2025..2026"), ["Report PSCAD.pdf", "pscad notes.txt"])
+        XCTAssertEqual(try names("dm:<2026"), [])
+        XCTAssertEqual(try names("file: dm:unknown"),
+                       ["unreported.doc", "cat.jpg", "dog.png", "song.mp3"])
+        XCTAssertNoThrow(try SearchQuery.parse("dm:thisweek dc:prevmonth da:last2weeks dm:jan dm:monday"))
+    }
+
+    func testDateConstantsShape() throws {
+        let cal = Calendar.current
+        let now = Date()
+        let (s, e) = try SearchQuery.parseDateRange("yesterday", now: now)
+        XCTAssertEqual(s, cal.startOfDay(for: cal.date(byAdding: .day, value: -1, to: now)!))
+        XCTAssertEqual(e, cal.startOfDay(for: now))
+        let (ts, te) = try SearchQuery.parseDateRange("thismonth", now: now)
+        XCTAssertEqual(ts, cal.dateInterval(of: .month, for: now)!.start)
+        XCTAssertEqual(te, cal.dateInterval(of: .month, for: now)!.end)
+    }
+
+    func testParentChildFunctions() throws {
+        XCTAssertEqual(try names("parent:/r/pics"), ["cat.jpg", "dog.png", "old"])
+        XCTAssertEqual(try names("infolder:/r/pics/"), ["cat.jpg", "dog.png", "old"])
+        XCTAssertEqual(try names("parent:pics"), ["cat.jpg", "dog.png", "old"])
+        XCTAssertEqual(try names("child:cat.jpg"), ["pics"])
+        XCTAssertEqual(try names("child:*.pdf"), ["docs"])
+        XCTAssertEqual(try names("childcount:3"), ["r", "docs", "pics"]) // r: docs, pics, empty
+        XCTAssertEqual(try names("childfoldercount:>=1"), ["r", "pics"])
+        XCTAssertEqual(try names("empty:"), ["old", "empty"])
+    }
+
+    func testDepthRootLenCount() throws {
+        XCTAssertEqual(try names("depth:1"), ["r"])
+        // root: = top of an indexed tree (its parent folder is not indexed)
+        XCTAssertEqual(try names("root:"), ["r", "song.mp3"])
+        XCTAssertEqual(try names("len:7 file:"), ["cat.jpg", "dog.png"])
+        let r = SearchEngine().search(try SearchQuery.parse("file: count:2"), in: index())
+        XCTAssertEqual(r.records.count, 2)
+    }
+
+    func testFileList() throws {
+        XCTAssertEqual(try names("filelist:cat.jpg|song.mp3"), ["cat.jpg", "song.mp3"])
+    }
+
+    func testType() throws {
+        XCTAssertEqual(try names("type:folder"), ["r", "docs", "pics", "old", "empty"])
+        let pdfKind = UTTypeKind.pdf
+        XCTAssertEqual(try names("type:\"\(pdfKind)\""), ["Report PSCAD.pdf"])
+    }
+
+    func testContent() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mine-content-\(UUID())")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let a = dir.appendingPathComponent("a.txt"), b = dir.appendingPathComponent("b.txt")
+        try "Hello Mine world".write(to: a, atomically: true, encoding: .utf8)
+        try "nothing here".write(to: b, atomically: true, encoding: .utf8)
+        let ix = FileIndex()
+        ix.upsertAll([FileRecord(path: a.path, size: 16), FileRecord(path: b.path, size: 12)])
+        func run(_ q: String) throws -> [String] {
+            SearchEngine().search(try SearchQuery.parse(q), in: ix).records.map(\.name)
+        }
+        XCTAssertEqual(try run("content:mine"), ["a.txt"])
+        XCTAssertEqual(try run("case:content:mine"), [])
+        XCTAssertEqual(try run("content:\"mine world\""), ["a.txt"])
+    }
+
+    func testShell() throws {
+        let ix = FileIndex()
+        let home = NSHomeDirectory()
+        ix.upsertAll([FileRecord(path: home + "/Downloads/x/a.zip"), FileRecord(path: home + "/Desktop/b.zip")])
+        let r = SearchEngine().search(try SearchQuery.parse("shell:downloads"), in: ix)
+        XCTAssertEqual(r.records.map(\.name), ["a.zip"])
+        XCTAssertThrowsError(try SearchQuery.parse("shell:nowhere"))
+    }
+}
+
+import UniformTypeIdentifiers
+enum UTTypeKind {
+    static var pdf: String { UTType.pdf.localizedDescription ?? "PDF" }
 }

@@ -74,22 +74,28 @@ evsearch watch [--interval N]    # FSEvents daemon + auto-save every N seconds
 evsearch stats                   # index statistics
 ```
 
-### Search syntax (Everything-compatible subset)
-| Syntax | Example |
+### Search syntax (Everything 1.4 syntax)
+
+Operators: space = AND, `|` = OR (binds tighter than AND, Everything's default), `!` = NOT,
+`< >` = grouping, `"…"` = exact phrase, `*` `?` = wildcards (whole name). A word containing `/` is matched against the full path.
+
+| Kind | Syntax |
 |---|---|
-| Space-separated phrases (AND) | `report 2024` |
-| Wildcards (auto-detected) | `*.pdf`, `report?.doc` |
-| Quoted phrase | `"quarterly report"` |
-| Case-sensitive | `case: REPORT` |
-| Regular expression | `regex:^rep.*\.pdf$` |
-| Whole word | `wholeword: report` |
-| Type filter | `file:` / `folder:` |
-| Extension | `ext:jpg,png` |
-| Size | `size:>1mb`, `size:100kb-1mb`, `size:0` |
-| Date (modified / created / accessed) | `dm:today`, `dc:last30`, `da:>2024-01-01` |
-| Folder filter | `parent:Downloads`, `child:Documents`, `path:/Applications` |
-| Empty file | `empty:` |
-| Phrase containing a path | `etc/hosts` (a phrase with `/` in it matches the full path) |
+| Modifiers (`mod:text` → that text; bare `mod:` → every later word; `no` prefix disables) | `case:` `ww:`/`wholeword:` `wfn:`/`wholefilename:`/`exact:` `startwith:` `endwith:` `path:` `regex:` `wildcards:` `diacritics:` `file:` `folder:` (`ascii:`/`utf8:` accepted) |
+| Type macros (Everything's extension lists) | `pic:` `video:` `audio:` `doc:` `zip:` `exe:` |
+| Literal macros | `quot:` `apos:` `amp:` `lt:` `gt:` `#<n>:` `#x<n>:` |
+| Extension | `ext:jpg;png` |
+| Size | `size:>1mb`, `size:1mb..5mb`, `size:tiny/small/medium/large/huge/gigantic/empty/unknown` |
+| Dates | `dm:` `dc:` `da:` (and `datemodified:` …): `today`, `yesterday`, `thisweek`, `prevmonth`, `last3days`, month/weekday names, `2024`, `2024-06`, `20240601`, `2024-06-01T10:30`, ranges `a..b`, `unknown` |
+| Folders | `parent:`/`infolder:` (direct, no subfolders), `shell:downloads`, `child:`, `childcount:`, `childfilecount:`, `childfoldercount:`, `empty:` (empty folders), `depth:`/`parents:`, `root:` |
+| Names | `len:`, `filelist:a\|b`, `type:` (Finder kind) |
+| Contents | `content:` `utf8content:` `ansicontent:` `utf16content:` `utf16becontent:` — read at query time; cloud-only placeholders are skipped |
+| Duplicates (grouped) | `sizedupe:` `dupe:` `namepartdupe:` `dmdupe:` `dcdupe:` `dadupe:` |
+| Result limit | `count:100` |
+
+Not supported (they need data Mine does not index, and give an error instead of 0 results):
+`attrib:`, `dr:`/`daterun:`, `rc:`/`recentchange:`, `runcount:`, media/image metadata
+(`album:` `artist:` `title:` `width:` `height:` `dimensions:` …), and the NTFS-only `frn:` `fsi:`.
 
 ## macOS-specific handling
 
@@ -107,7 +113,7 @@ evsearch stats                   # index statistics
 
 ## Limitations (v1) / future work
 
-- `content:` (file-content search) is not supported — Everything indexes it optionally
+- `content:` reads files at query time and skips cloud-only (dataless) placeholders, so it does not download them
 - HTTP server / IPC are not supported — replaced by the CLI
 - `da:` (accessed date) is substituted with the modified date, since macOS has no access-time API
 - The index snapshot is saved on quit/manual action — on a crash, up to `interval` worth of

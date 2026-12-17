@@ -1,8 +1,9 @@
 import Foundation
+import UniformTypeIdentifiers
 
 public struct SearchResult {
     public var records: [FileRecord]
-    /// Total matches found (capped at limit + 1 to signal "more").
+    /// Total matches found.
     public var totalMatched: Int
     public var elapsed: TimeInterval
 }
@@ -16,19 +17,38 @@ public final class SearchEngine {
 
     public init() {}
 
-    public func search(_ query: SearchQuery, in index: FileIndex, limit: Int = 100_000) -> SearchResult {
+    /// - Parameter isCancelled: polled while scanning so a superseded
+    ///   search-as-you-type query (notably a slow `content:` one) stops early.
+    public func search(_ query: SearchQuery, in index: FileIndex, limit: Int = 100_000,
+                       isCancelled: () -> Bool = { false }) -> SearchResult {
         let t0 = Date()
         let snapshot = index.allRecords()
-        var matches: [FileRecord] = []
-        matches.reserveCapacity(min(limit, snapshot.count))
-        var total = 0
+        let ctx = SearchContext(records: snapshot, needsFolderInfo: query.needsFolderInfo)
+        let cap = min(limit, query.maxCount ?? Int.max)
 
-        for record in snapshot {
-            if query.matches(record: record) {
+        if let dupeKey = query.dupeKey {
+            // Duplicates can only be judged against the full match set, so
+            // collect everything first, keep shared keys, then cap.
+            var all: [FileRecord] = []
+            for (n, record) in snapshot.enumerated() {
+                if n & 255 == 0 && isCancelled() { break }
+                if query.matches(record: record, ctx) { all.append(record) }
+            }
+            var dupes = Self.duplicates(of: all, by: dupeKey)
+            if let m = query.maxCount { dupes = Array(dupes.prefix(m)) }
+            return SearchResult(records: Array(dupes.prefix(cap)), totalMatched: dupes.count,
+                                elapsed: Date().timeIntervalSince(t0))
+        }
+
+        var matches: [FileRecord] = []
+        matches.reserveCapacity(min(cap, snapshot.count))
+        var total = 0
+        for (n, record) in snapshot.enumerated() {
+            if n & 255 == 0 && isCancelled() { break }
+            if query.matches(record: record, ctx) {
                 total += 1
-                if matches.count < limit {
-                    matches.append(record)
-                }
+                if matches.count < cap { matches.append(record) }
+                if let m = query.maxCount, total >= m { break }
             }
         }
 
@@ -43,79 +63,176 @@ public final class SearchEngine {
 
         return SearchResult(records: matches, totalMatched: total, elapsed: Date().timeIntervalSince(t0))
     }
+
+    /// Comparable grouping value for a dupe key (number for size/dates,
+    /// text for names).
+    struct DupeValue: Hashable, Comparable {
+        var number: Double
+        var text: String
+        static func < (a: DupeValue, b: DupeValue) -> Bool {
+            a.number != b.number ? a.number < b.number : a.text < b.text
+        }
+    }
+
+    static func dupeValue(_ r: FileRecord, _ key: SearchQuery.DupeKey) -> DupeValue? {
+        switch key {
+        case .name:
+            return DupeValue(number: 0, text: r.nameLower)
+        case .namePart:
+            return DupeValue(number: 0, text: (r.nameLower as NSString).deletingPathExtension)
+        case .size:
+            // Folder sizes are not indexed (always 0), so only files take part.
+            return r.isDirectory ? nil : DupeValue(number: Double(r.size), text: "")
+        case .modified, .accessed: // macOS: no access-date key; use modified
+            return r.modifiedDate.map { DupeValue(number: $0.timeIntervalSinceReferenceDate, text: "") }
+        case .created:
+            return r.createdDate.map { DupeValue(number: $0.timeIntervalSinceReferenceDate, text: "") }
+        }
+    }
+
+    /// Records whose key is shared by 2+ records, grouped by key (ascending)
+    /// and by path within a group, so each set of duplicates sits together.
+    static func duplicates(of records: [FileRecord], by key: SearchQuery.DupeKey) -> [FileRecord] {
+        var groups: [DupeValue: [FileRecord]] = [:]
+        for r in records {
+            if let v = dupeValue(r, key) { groups[v, default: []].append(r) }
+        }
+        var out: [FileRecord] = []
+        for v in groups.keys.sorted() {
+            let g = groups[v]!
+            if g.count >= 2 { out.append(contentsOf: g.sorted { $0.pathLower < $1.pathLower }) }
+        }
+        return out
+    }
+}
+
+// MARK: - Per-search context
+
+/// Lazily built tables a few functions need (child:, empty:, root:,
+/// type:), shared by every record of one search.
+public final class SearchContext {
+    struct FolderInfo { var files = 0; var folders = 0; var childNames: [Int] = [] }
+
+    let records: [FileRecord]
+    /// parent path -> its direct children in the index
+    private(set) var folders: [String: FolderInfo] = [:]
+    /// every indexed folder path
+    private(set) var folderPaths: Set<String> = []
+    private var typeCache: [String: String] = [:]
+
+    init(records: [FileRecord], needsFolderInfo: Bool) {
+        self.records = records
+        if needsFolderInfo {
+            for (i, r) in records.enumerated() {
+                var info = folders[r.parentPath] ?? FolderInfo()
+                if r.isDirectory { info.folders += 1 } else { info.files += 1 }
+                info.childNames.append(i)
+                folders[r.parentPath] = info
+                if r.isDirectory { folderPaths.insert(r.path) }
+            }
+        }
+    }
+
+    /// Localized kind text, e.g. "PDF document" / "PDF 문서", "Folder".
+    func kind(of r: FileRecord) -> String {
+        if r.isDirectory { return "folder" }
+        let ext = r.fileExtension
+        if let k = typeCache[ext] { return k }
+        let k = (UTType(filenameExtension: ext)?.localizedDescription ?? (ext.isEmpty ? "document" : ext + " file")).lowercased()
+        typeCache[ext] = k
+        return k
+    }
 }
 
 // MARK: - Query matching
 
 extension SearchQuery {
 
+    /// Evaluates the query on one record outside a search (no folder table).
     public func matches(record: FileRecord) -> Bool {
-        // Type filter
-        if let t = fileType {
-            switch t {
-            case .file: if record.isDirectory { return false }
-            case .folder: if !record.isDirectory { return false }
-            }
-        }
-
-        // Extension filter
-        if let exts = extensions {
-            let e = record.fileExtension
-            var ok = false
-            for candidate in exts {
-                if candidate == e { ok = true; break }
-                if candidate.contains("*") || candidate.contains("?") {
-                    if GlobMatcher.match(pattern: candidate, string: e) { ok = true; break }
-                }
-            }
-            if !ok { return false }
-        }
-
-        // Size filter (files only)
-        if let r = sizeRange {
-            if record.isDirectory { return false }
-            if !r.contains(record.size) { return false }
-        }
-
-        // Date filters
-        for f in dateFilters {
-            let d: Date?
-            switch f.field {
-            case .modified: d = record.modifiedDate
-            case .created: d = record.createdDate
-            case .accessed: d = record.modifiedDate // macOS: no access-date key; use modified
-            }
-            guard let dv = d else { return false }
-            if let s = f.start, dv < s { return false }
-            if let e = f.end, dv >= e { return false }
-        }
-
-        // Parent / child / path filters
-        if let p = parentContains {
-            let needle = p.lowercased()
-            if !record.parentPath.lowercased().contains(needle) { return false }
-        }
-        if let c = childOf {
-            var normalized = c
-            if normalized.hasSuffix("/") { normalized.removeLast() }
-            let parent = record.parentPath
-            if parent != normalized && !parent.hasSuffix("/" + normalized) { return false }
-        }
-        if let pc = pathContains {
-            if !record.pathLower.contains(pc.lowercased()) { return false }
-        }
-        if let empty = emptyOnly, empty {
-            if record.isDirectory || record.size != 0 { return false }
-        }
-
-        // Terms — all must match (AND)
-        for term in terms {
-            if !matches(term: term, record: record) { return false }
-        }
-        return true
+        matches(record: record, SearchContext(records: [record], needsFolderInfo: needsFolderInfo))
     }
 
-    func matches(term: Term, record: FileRecord) -> Bool {
+    public func matches(record: FileRecord, _ ctx: SearchContext) -> Bool {
+        Self.eval(root, record, ctx)
+    }
+
+    static func eval(_ node: Node, _ r: FileRecord, _ ctx: SearchContext) -> Bool {
+        switch node {
+        case .all: return true
+        case .and(let cs):
+            for c in cs where !eval(c, r, ctx) { return false }
+            return true
+        case .or(let cs):
+            for c in cs where eval(c, r, ctx) { return true }
+            return false
+        case .not(let c): return !eval(c, r, ctx)
+        case .term(let t): return matches(term: t, record: r)
+        case .filter(let f): return eval(f, r, ctx)
+        }
+    }
+
+    static func eval(_ f: Filter, _ r: FileRecord, _ ctx: SearchContext) -> Bool {
+        switch f {
+        case .isFile: return !r.isDirectory
+        case .isFolder: return r.isDirectory
+        case .ext(let set):
+            if r.isDirectory { return false }
+            let e = r.fileExtension
+            if set.exact.contains(e) { return true }
+            return set.globs.contains { GlobMatcher.match(pattern: $0, string: e) }
+        case .size(let range):
+            return !r.isDirectory && range.contains(r.size)
+        case .sizeUnknown:
+            return r.isDirectory
+        case .date(let df):
+            let d: Date?
+            switch df.field {
+            case .modified, .accessed: d = r.modifiedDate // macOS: no access-date key; use modified
+            case .created: d = r.createdDate
+            }
+            if df.unknown { return d == nil }
+            guard let dv = d else { return false }
+            if let s = df.start, dv < s { return false }
+            if let e = df.end, dv >= e { return false }
+            return true
+        case .inFolder(let folder):
+            return r.parentPath.compare(folder, options: .caseInsensitive) == .orderedSame
+        case .parentName(let name):
+            return FileRecord.asciiLowercase((r.parentPath as NSString).lastPathComponent) == name
+        case .under(let folder):
+            return r.path == folder || r.path.hasPrefix(folder == "/" ? "/" : folder + "/")
+        case .child(let term):
+            guard r.isDirectory, let info = ctx.folders[r.path] else { return false }
+            return info.childNames.contains { matches(term: term, record: ctx.records[$0]) }
+        case .childCount(let range):
+            guard r.isDirectory else { return false }
+            let i = ctx.folders[r.path]
+            return range.contains((i?.files ?? 0) + (i?.folders ?? 0))
+        case .childFileCount(let range):
+            return r.isDirectory && range.contains(ctx.folders[r.path]?.files ?? 0)
+        case .childFolderCount(let range):
+            return r.isDirectory && range.contains(ctx.folders[r.path]?.folders ?? 0)
+        case .emptyFolder:
+            return r.isDirectory && ctx.folders[r.path] == nil
+        case .depth(let range):
+            let n = r.path == "/" ? 0 : r.path.reduce(0) { $1 == "/" ? $0 + 1 : $0 }
+            return range.contains(n)
+        case .root:
+            return !ctx.folderPaths.contains(r.parentPath)
+        case .nameLength(let range):
+            return range.contains(r.name.count)
+        case .fileList(let names):
+            return names.contains(r.nameLower)
+        case .type(let text):
+            return ctx.kind(of: r).contains(text)
+        case .content(let needle, let enc, let cs):
+            return !r.isDirectory && ContentSearcher.fileContains(path: r.path, needle: needle,
+                                                                  encoding: enc, caseSensitive: cs)
+        }
+    }
+
+    static func matches(term: Term, record: FileRecord) -> Bool {
         let subject = term.matchesFullPath ? record.path : record.name
         switch term.mode {
         case .regex:
@@ -125,20 +242,74 @@ extension SearchQuery {
         case .wildcard:
             let pattern = term.caseSensitive ? term.raw : term.raw.lowercased()
             let s = term.caseSensitive ? subject : subject.lowercased()
-            if term.wholeWord {
-                // whole-word + wildcard: anchored glob already; require boundaries
-                return GlobMatcher.matchWholeWord(pattern: pattern, string: s)
-            }
             return GlobMatcher.match(pattern: pattern, string: s)
         case .contains:
-            let pattern = term.caseSensitive ? term.raw : term.raw.lowercased()
-            let s = term.caseSensitive ? subject : subject.lowercased()
-            if pattern.isEmpty { return true }
-            if term.wholeWord {
-                return GlobMatcher.containsWholeWord(needle: pattern, haystack: s)
+            if term.raw.isEmpty { return true }
+            // Plain ASCII-folded strings are the fast path (fast_ascii_search);
+            // Foundation options cover diacritics and non-ASCII case.
+            if term.ignoreDiacritics || (!term.caseSensitive && term.needsUnicodeFold) {
+                var opts: String.CompareOptions = []
+                if !term.caseSensitive { opts.insert(.caseInsensitive) }
+                if term.ignoreDiacritics { opts.insert(.diacriticInsensitive) }
+                return textMatch(subject, term.raw, term, opts)
             }
-            return s.range(of: pattern) != nil
+            let s = term.caseSensitive ? subject : (term.matchesFullPath ? record.pathLower : record.nameLower)
+            let needle = term.caseSensitive ? term.raw : term.needleLower
+            return textMatch(s, needle, term, [])
         }
+    }
+
+    /// contains / whole word / whole filename / starts with / ends with.
+    static func textMatch(_ s: String, _ needle: String, _ term: Term, _ opts: String.CompareOptions) -> Bool {
+        if term.wholeFilename { return s.compare(needle, options: opts) == .orderedSame }
+        if term.startWith && term.endWith {
+            return s.compare(needle, options: opts) == .orderedSame
+        }
+        if term.startWith { return s.range(of: needle, options: opts.union(.anchored)) != nil }
+        if term.endWith { return s.range(of: needle, options: opts.union([.anchored, .backwards])) != nil }
+        if term.wholeWord {
+            return opts.isEmpty ? GlobMatcher.containsWholeWord(needle: needle, haystack: s)
+                : GlobMatcher.containsWholeWord(needle: needle.folding(options: opts, locale: nil),
+                                                haystack: s.folding(options: opts, locale: nil))
+        }
+        return s.range(of: needle, options: opts) != nil
+    }
+}
+
+// MARK: - content:
+
+enum ContentSearcher {
+    /// Reads the file at query time, as Everything does for content:.
+    /// Cloud placeholders (iCloud / Synology on-demand "dataless" files) are
+    /// skipped: reading them would download the whole file.
+    static func fileContains(path: String, needle: String, encoding: SearchQuery.ContentEncoding,
+                             caseSensitive: Bool) -> Bool {
+        if needle.isEmpty { return true }
+        var st = stat()
+        guard stat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return false }
+        let SF_DATALESS: UInt32 = 0x40000000
+        if st.st_flags & SF_DATALESS != 0 { return false }
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .alwaysMapped) else {
+            return false
+        }
+        let enc: String.Encoding
+        switch encoding {
+        case .utf8: enc = .utf8
+        case .ansi: enc = .windowsCP1252
+        case .utf16LE: enc = .utf16LittleEndian
+        case .utf16BE: enc = .utf16BigEndian
+        }
+        if caseSensitive, let bytes = needle.data(using: enc) {
+            return data.range(of: bytes) != nil
+        }
+        let text: String
+        if encoding == .utf8 {
+            text = String(decoding: data, as: UTF8.self)
+        } else {
+            guard let t = String(data: data, encoding: enc) else { return false }
+            text = t
+        }
+        return text.range(of: needle, options: caseSensitive ? [] : .caseInsensitive) != nil
     }
 }
 

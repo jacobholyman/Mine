@@ -47,21 +47,54 @@ struct HelpView: View {
 
     private var syntaxGrid: some View {
         Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 6) {
-            syntaxRow("report", "names containing “report” — several words all must match (AND)")
+            group("Operators")
+            syntaxRow("report 2024", "space = AND: every word must match")
+            syntaxRow("jpg|png", "| = OR (binds tighter than AND: a b|c = a AND (b OR c))")
+            syntaxRow("!temp", "! = NOT")
+            syntaxRow("<pic:|video:> dm:2024", "< > = grouping")
             syntaxRow("\"quarterly report\"", "an exact phrase (double quotes)")
-            syntaxRow("*.pdf", "wildcards: * (any run) and ? (one character)")
-            syntaxRow("file:  /  folder:", "restrict to files / folders (file:false means folders)")
-            syntaxRow("ext:jpg,png", "by extension (comma-separated list)")
-            syntaxRow("size:>1mb", "size range — >, <, >=, <=, or a-b range; units b, kb, mb, gb, tb")
-            syntaxRow("size:100kb-2mb", "sizes between 100 KB and 2 MB")
-            syntaxRow("dm:last7", "modified date — today, yesterday, last7, pastmonth, 2026-01-01, a-b range")
-            syntaxRow("dc:today  /  da:last30", "created date / accessed date")
-            syntaxRow("parent:Documents", "parent path contains “Documents”")
-            syntaxRow("child:Reports", "a direct child of the folder “Reports”")
-            syntaxRow("path:/Users/jacob", "full path contains the text")
-            syntaxRow("empty:", "zero-byte files only")
-            syntaxRow("note", "a plain word containing “/” is matched against the full path, "
-                        + "exactly like Everything")
+            syntaxRow("*.pdf  report?.doc", "wildcards: * (any run) and ? (one character), whole name")
+            syntaxRow("etc/hosts", "a word containing / is matched against the full path")
+
+            group("Modifiers — mod:text applies to that text; a bare mod: to every later word")
+            syntaxRow("case:PSCAD", "match case (nocase: turns it off)")
+            syntaxRow("ww:report", "whole words only (wholeword:)")
+            syntaxRow("wfn:cat.jpg", "the whole file name (wholefilename:, exact:)")
+            syntaxRow("startwith:IMG_  endwith:.png", "name starts / ends with the text")
+            syntaxRow("path:pics", "match against the full path instead of the name")
+            syntaxRow("regex:^\\d{8}\\.jpg$", "regular expression")
+            syntaxRow("nowildcards:a*b", "treat * and ? literally")
+            syntaxRow("nodiacritics:cafe", "ignore accents (é = e)")
+            syntaxRow("file:  folder:", "files only / folders only (file:report = files named report)")
+
+            group("Macros")
+            syntaxRow("pic: video: audio: doc: zip: exe:", "file-type groups (Everything's extension lists)")
+            syntaxRow("quot: apos: amp: lt: gt: #38: #x26:", "literal \" ' & < > and characters by code")
+
+            group("Functions — value can be =, <, <=, >, >=, a..b or a-b")
+            syntaxRow("ext:jpg;png", "by extension (; or , separated)")
+            syntaxRow("size:>1mb  size:1mb..5mb", "file size; units kb mb gb tb")
+            syntaxRow("size:tiny small medium large huge gigantic empty", "10KB / 100KB / 1MB / 16MB / 128MB bands, 0 bytes")
+            syntaxRow("dm:today  dc:2024  da:lastweek", "modified / created / accessed date")
+            syntaxRow("dm:thisyear prevmonth last3days 2024-06 20240601", "date words and formats; dm:unknown = no date")
+            syntaxRow("parent:~/Downloads  infolder:", "directly in that folder (no subfolders); parent:Name = folder name")
+            syntaxRow("shell:downloads", "inside a known folder, subfolders included")
+            syntaxRow("child:*.mp3", "folders that directly contain a matching item")
+            syntaxRow("childcount:  childfilecount:  childfoldercount:", "folders by number of items")
+            syntaxRow("empty:", "empty folders")
+            syntaxRow("depth:3  root:", "number of parent folders / top of an indexed folder")
+            syntaxRow("len:<5", "file-name length")
+            syntaxRow("type:PDF", "kind as shown by Finder (e.g. PDF document, Folder)")
+            syntaxRow("filelist:a.txt|b.txt", "any of these exact names")
+            syntaxRow("content:hello", "file contents (slow; cloud-only files are skipped)")
+            syntaxRow("sizedupe:  dupe:  namepartdupe:  dmdupe:", "duplicates by size / name / name without ext / date, grouped")
+            syntaxRow("count:100", "show at most this many results")
+        }
+    }
+
+    private func group(_ title: String) -> some View {
+        GridRow {
+            Text(title).font(.subheadline.bold()).gridCellColumns(2).padding(.top, 6)
         }
     }
 
